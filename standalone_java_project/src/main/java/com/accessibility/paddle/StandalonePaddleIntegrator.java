@@ -8,18 +8,22 @@ import com.itextpdf.kernel.pdf.*;
 import com.itextpdf.kernel.pdf.canvas.PdfCanvas;
 import com.itextpdf.kernel.pdf.canvas.PdfCanvasConstants;
 import com.itextpdf.kernel.geom.Rectangle;
+import com.itextpdf.kernel.pdf.tagging.PdfStructTreeRoot;
 import com.itextpdf.kernel.pdf.tagging.StandardRoles;
 import com.itextpdf.kernel.pdf.tagutils.TagTreePointer;
 import com.itextpdf.kernel.pdf.tagutils.TagReference;
 import com.itextpdf.kernel.colors.DeviceRgb;
 import com.itextpdf.kernel.font.PdfFont;
 import com.itextpdf.kernel.font.PdfFontFactory;
+import com.itextpdf.io.font.PdfEncodings;
 import com.itextpdf.io.font.constants.StandardFonts;
 import com.itextpdf.kernel.pdf.extgstate.PdfExtGState;
+import com.itextpdf.kernel.pdf.navigation.PdfExplicitDestination;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.*;
 
 /**
@@ -29,10 +33,30 @@ import java.util.*;
  */
 public class StandalonePaddleIntegrator {
     private static final Logger logger = LoggerFactory.getLogger(StandalonePaddleIntegrator.class);
-    
+
+    /**
+     * Embedded Unicode font for OCR text (PDF/UA-friendly); falls back to Helvetica if missing.
+     * Must be recreated for each {@link PdfDocument}: reusing a PdfFont across documents causes
+     * "Pdf indirect object belongs to other PDF document" when flushing (e.g. visible bbox PDF).
+     */
+    private PdfFont ocrFontCache;
+
     private final StandaloneJsonParser parser;
     private boolean h1Emitted = false;
     private int lastHeadingLevel = 0;
+
+    private static final class HeadingBookmark {
+        final int pageNumber;
+        final String title;
+
+        HeadingBookmark(int pageNumber, String title) {
+            this.pageNumber = pageNumber;
+            this.title = title;
+        }
+    }
+
+    /** Collected while tagging; turned into document outline at end (PAC “bookmarks if headings”). */
+    private final List<HeadingBookmark> headingBookmarks = new ArrayList<>();
 
     /**
      * Controls whether OCR words are painted visibly.
@@ -46,7 +70,38 @@ public class StandalonePaddleIntegrator {
     public StandalonePaddleIntegrator() {
         this.parser = new StandaloneJsonParser();
     }
-    
+
+    /**
+     * Noto Sans embedded with Identity-H so arbitrary OCR Unicode passes PDF/UA font checks
+     * better than standard 14 Helvetica (no ToUnicode gaps for many code points).
+     */
+    private PdfFont getOcrFont() throws IOException {
+        if (ocrFontCache != null) {
+            return ocrFontCache;
+        }
+        try (InputStream is = StandalonePaddleIntegrator.class.getResourceAsStream("/fonts/NotoSans-Regular.ttf")) {
+            if (is != null) {
+                byte[] bytes = is.readAllBytes();
+                ocrFontCache = PdfFontFactory.createFont(
+                        bytes,
+                        PdfEncodings.IDENTITY_H,
+                        PdfFontFactory.EmbeddingStrategy.FORCE_EMBEDDED,
+                        true);
+                logger.info("Using embedded Noto Sans for OCR text layer");
+                return ocrFontCache;
+            }
+        } catch (Exception e) {
+            logger.warn("Could not load /fonts/NotoSans-Regular.ttf: {} — using Helvetica", e.getMessage());
+        }
+        ocrFontCache = PdfFontFactory.createFont(StandardFonts.HELVETICA);
+        return ocrFontCache;
+    }
+
+    /** PdfFont instances are tied to the document they were first written into. */
+    private void resetOcrFontCacheForNewDocument() {
+        ocrFontCache = null;
+    }
+
     /**
      * Process standalone JSON and create accessible PDF
      * 
@@ -100,11 +155,14 @@ public class StandalonePaddleIntegrator {
         // Configure writer for accessibility
         WriterProperties writerProperties = new WriterProperties();
         writerProperties.addXmpMetadata();
+        writerProperties.addUAXmpMetadata();
         PdfWriter writer = new PdfWriter(outputPdf, writerProperties);
         
         PdfDocument pdfDoc = new PdfDocument(reader, writer);
-        
+        resetOcrFontCacheForNewDocument();
+
         try {
+            headingBookmarks.clear();
             // Enable tagging
             pdfDoc.setTagged();
             
@@ -124,12 +182,79 @@ public class StandalonePaddleIntegrator {
                     addClickableBoundingBoxes(page, pageResults);
                 }
             }
-            
+
+            removeCircularRoleMappings(pdfDoc);
+            addHeadingBookmarks(pdfDoc);
+
             logger.info("Accessibility tagging completed");
             
         } finally {
             pdfDoc.close();
         }
+    }
+
+    /** PAC treats RoleMap entries that map a standard role to itself as circular / invalid. */
+    private void removeCircularRoleMappings(PdfDocument pdfDoc) {
+        PdfStructTreeRoot structRoot = pdfDoc.getStructTreeRoot();
+        if (structRoot == null) {
+            return;
+        }
+        PdfDictionary roleMap = structRoot.getRoleMap();
+        if (roleMap == null || roleMap.size() == 0) {
+            return;
+        }
+        List<PdfName> toRemove = new ArrayList<>();
+        for (PdfName key : roleMap.keySet()) {
+            PdfObject val = roleMap.get(key);
+            if (val instanceof PdfName && key.equals(val)) {
+                toRemove.add(key);
+            }
+        }
+        for (PdfName key : toRemove) {
+            roleMap.remove(key);
+        }
+        if (!toRemove.isEmpty()) {
+            logger.info("Removed {} identity RoleMap entries (PAC circular mapping)", toRemove.size());
+        }
+    }
+
+    private void addHeadingBookmarks(PdfDocument pdfDoc) {
+        if (headingBookmarks.isEmpty()) {
+            return;
+        }
+        PdfOutline root = pdfDoc.getOutlines(false);
+        for (HeadingBookmark hb : headingBookmarks) {
+            if (hb.pageNumber < 1 || hb.pageNumber > pdfDoc.getNumberOfPages()) {
+                continue;
+            }
+            PdfPage destPage = pdfDoc.getPage(hb.pageNumber);
+            PdfOutline item = root.addOutline(hb.title);
+            item.addDestination(PdfExplicitDestination.createFit(destPage));
+        }
+        logger.info("Added {} outline bookmarks from headings", headingBookmarks.size());
+    }
+
+    private void registerHeadingForOutline(PdfPage page, String actualText, List<WordData> words) {
+        int pn = page.getDocument().getPageNumber(page);
+        String t = null;
+        if (actualText != null && !actualText.trim().isEmpty()) {
+            t = actualText.trim().replace('\r', ' ').replace('\n', ' ');
+        } else if (words != null && !words.isEmpty()) {
+            StringBuilder sb = new StringBuilder();
+            for (WordData w : words) {
+                if (w.getText() != null) {
+                    sb.append(w.getText());
+                }
+            }
+            t = sb.toString().trim();
+        }
+        if (t == null || t.isEmpty()) {
+            return;
+        }
+        if (t.length() > 250) {
+            t = t.substring(0, 247) + "...";
+        }
+        headingBookmarks.add(new HeadingBookmark(pn, t));
     }
     
     /**
@@ -140,29 +265,18 @@ public class StandalonePaddleIntegrator {
         
         logger.info("Processing page {} with {} elements", 
                    pageResults.getPageNumber(), pageResults.getElements().size());
-        
-        // FIX: Wrap the original page content (background image) in an Artifact tag
-        // This prevents "Tagged content - Failed" errors in accessibility checkers
-        // by explicitly telling them to ignore the background content.
-        try {
-            // Write "BMC /Artifact" before the existing content
-            com.itextpdf.kernel.pdf.canvas.PdfCanvas canvasBefore = 
-                new com.itextpdf.kernel.pdf.canvas.PdfCanvas(
-                    page.newContentStreamBefore(), page.getResources(), pdfDoc);
-            canvasBefore.beginMarkedContent(com.itextpdf.kernel.pdf.PdfName.Artifact);
-            
-            // Write "EMC" after the existing content
-            com.itextpdf.kernel.pdf.canvas.PdfCanvas canvasAfter = 
-                new com.itextpdf.kernel.pdf.canvas.PdfCanvas(
-                    page.newContentStreamAfter(), page.getResources(), pdfDoc);
-            canvasAfter.endMarkedContent();
-            
-            logger.info("✅ Marked original page content as Artifact (Background)");
-        } catch (Exception e) {
-            logger.warn("⚠️ Failed to mark background as artifact: {}", e.getMessage());
-        }
 
-        // Create a new canvas for this specific page (appends to the 'after' stream)
+        // Fresh heading outline per page (multi-page docs were stuck after first H1)
+        h1Emitted = false;
+        lastHeadingLevel = 0;
+        
+        // Do NOT wrap the original raster/vector page paint ops in /Artifact BMC…EMC.
+        // PAC (Matterhorn) flags "Tagged content present inside an artifact" when real
+        // structure (P/Span/H) is painted in content streams that still lie inside an
+        // open Artifact marked-content sequence — iText’s stream ordering makes that easy
+        // to hit. The meaningful text for AT is the tagged OCR layer below; the scan
+        // background remains ordinary page content.
+
         PdfCanvas canvas = new PdfCanvas(page);
         
         // Get a fresh tag pointer for this page to ensure proper isolation
@@ -259,6 +373,12 @@ public class StandalonePaddleIntegrator {
                 logger.info("🔧 Processing CAPTION element");
                 processCaptionElement(element, tagPointer, canvas, page, pdfPageInfo);
                 break;
+            case "figure_title":
+            case "table_title":
+                // Table / figure headings (DocLayNet-style) → CAPTION for distinct VoiceOver semantics vs H1–H6
+                logger.info("🔧 Processing FIGURE_TITLE / TABLE_TITLE as Caption");
+                processCaptionElement(element, tagPointer, canvas, page, pdfPageInfo);
+                break;
             case "formula":
                 logger.info("🔧 Processing FORMULA element");
                 processFormulaElement(element, tagPointer, canvas, page);
@@ -305,7 +425,8 @@ public class StandalonePaddleIntegrator {
         
         TableCustomData tableData = element.getTableCustomData();
         if (tableData == null) {
-            logger.warn("Table element has no custom data, skipping table processing");
+            logger.warn("Table element has no cell grid — emitting as paragraph text for screen readers");
+            processTextElement(element, tagPointer, canvas, page, pdfPageInfo);
             return;
         }
         
@@ -509,7 +630,7 @@ public class StandalonePaddleIntegrator {
         final double sx = pdfW / (double) pdfPageInfo.getImageWidth();
         final double sy = pdfH / (double) pdfPageInfo.getImageHeight();
 
-        PdfFont font = PdfFontFactory.createFont(StandardFonts.HELVETICA);
+        PdfFont font = getOcrFont();
 
         canvas.saveState();
         if (!DRAW_OCR_WORDS_VISIBLE) {
@@ -617,7 +738,7 @@ public class StandalonePaddleIntegrator {
         final double sx = pdfW / (double) pdfPageInfo.getImageWidth();
         final double sy = pdfH / (double) pdfPageInfo.getImageHeight();
 
-        PdfFont font = PdfFontFactory.createFont(StandardFonts.HELVETICA);
+        PdfFont font = getOcrFont();
 
         int emitted = 0;
         for (WordData w : words) {
@@ -679,12 +800,8 @@ public class StandalonePaddleIntegrator {
                 tmA = 1; tmB = 0; tmC = 0; tmD = 1; tmX = (float) pdfX0; tmY = (float) pdfY0;
             }
 
-            // Add tag structure for accessibility
-            tagPointer.addTag(StandardRoles.P);
-            // v18 FIX: Do NOT set ActualText on the P.
-            // The text content drawn inside (invisible/transparent) is sufficient for accessibility.
-            // Setting ActualText here causes "Nested alternate text" errors because it replaces "real" text.
-            // tagPointer.getProperties().setActualText(txt); // REMOVED
+            // Word runs must be Span inside P/Hx — not nested P tags (screen readers rely on this structure)
+            tagPointer.addTag(StandardRoles.SPAN);
             TagReference spanRef = tagPointer.getTagReference();
 
             canvas.saveState();
@@ -825,7 +942,7 @@ public class StandalonePaddleIntegrator {
             return;
         }
         
-        PdfFont font = PdfFontFactory.createFont(StandardFonts.HELVETICA);
+        PdfFont font = getOcrFont();
         float fontSize = h; // Use full height like word-level OCR
         
         // Calculate horizontal scaling to fit text
@@ -884,7 +1001,7 @@ public class StandalonePaddleIntegrator {
             return;
         }
         
-        PdfFont font = PdfFontFactory.createFont(StandardFonts.HELVETICA);
+        PdfFont font = getOcrFont();
         float fontSize = h; // Use full height like word-level OCR
         
         // Calculate horizontal scaling to fit text
@@ -929,70 +1046,20 @@ public class StandalonePaddleIntegrator {
         String ocrText = element.getText();
         boolean hasOcrText = ocrText != null && !ocrText.trim().isEmpty();
 
-        // FIX for "Figures alternate text - Failed" AND "Nested alternate text - Failed":
-        // The Dilemma: 
-        // 1. If we tag as FIGURE, we MUST provide Alt Text (fixes "Figures alternate text"), 
-        //    BUT providing Alt Text on a parent while children have ActualText causes "Nested alternate text".
-        // 2. The Solution: If we have valid OCR text, this is logically a Text Container, not a Figure.
-        //    So we change the tag to SECT (Section) or PART. This allows child SPANs with ActualText
-        //    and removes the requirement for Alt Text.
-        
+        // PDF/UA: Span must sit under a block like P (not directly under Sect). An empty Figure plus
+        // sibling Spans also confuses alternate-text checks. When we already have OCR words, emit P > Span only.
         if (hasOcrText) {
-            // Create Figure tag first
-            tagPointer.addTag(StandardRoles.FIGURE);
-            
-            // Do NOT set AlternateDescription when we have word-level OCR
-            // Setting Alt Text on a parent while children have ActualText causes "Nested alternate text" errors
-            String altText = element.getAltText();
-            if (altText != null && !altText.trim().isEmpty()) {
-                tagPointer.getProperties().setAlternateDescription(altText);
-                logger.debug("Set alt text for figure: {}", altText);
-            } else {
-                String defaultDescription = "Figure or image (score: " + String.format("%.2f", element.getScore()) + ")";
-                tagPointer.getProperties().setAlternateDescription(defaultDescription);
-                logger.debug("Using default description for figure (no alt text provided)");
-            }
-            
-            TagReference figureRef = tagPointer.getTagReference();
-            canvas.openTag(figureRef);
-            
-            // Draw invisible content to create MCID for bounding box highlighting
-            // PDF viewers need content (MCID) inside tags to enable bounding box highlighting
-            if (element.getPdfBbox() != null && element.getPdfBbox().size() >= 4) {
-                try {
-                    List<Double> bbox = element.getPdfBbox();
-                    float x = bbox.get(0).floatValue();
-                    float y = bbox.get(1).floatValue();
-                    float w = (float)(bbox.get(2) - bbox.get(0));
-                    float h = (float)(bbox.get(3) - bbox.get(1));
-                    
-                    if (w > 0 && h > 0) {
-                        // Draw invisible rectangle to create MCID
-                        canvas.saveState();
-                        PdfExtGState gs = new PdfExtGState();
-                        gs.setFillOpacity(0.0f);  // Fully transparent
-                        canvas.setExtGState(gs);
-                        canvas.rectangle(x, y, w, h);
-                        canvas.fill();
-                        canvas.restoreState();
-                    }
-                } catch (Exception e) {
-                    logger.warn("⚠️  Failed to draw invisible content for Figure tag: {}", e.getMessage());
-                }
-            }
-            
-            canvas.closeTag();
-            tagPointer.moveToParent(); // Back to Sect level
-            
-            // Now create word-level P tags as siblings under Sect (after Figure tag)
-            logger.info("  📝 Element has OCR text - creating Figure tag and word-level P tags as siblings under Sect");
-            
-            // Paint word-level OCR back onto the page as native text (invisible by default/transparent)
-            // This will create P tags directly under Sect (at the same level as Figure tag)
+            logger.info("  📝 Figure layout with OCR text — emitting P/Span (skip Figure wrapper for PDF/UA)");
+            tagPointer.addTag(StandardRoles.P);
+            TagReference pRef = tagPointer.getTagReference();
+            canvas.openTag(pRef);
             try {
                 addWordLevelOcrTextLayerWithTags(element, tagPointer, canvas, page, pdfPageInfo);
             } catch (Exception e) {
                 logger.warn("⚠️  Failed to paint word-level OCR text layer: {}", e.getMessage());
+            } finally {
+                canvas.closeTag();
+                tagPointer.moveToParent();
             }
         } else {
             // Treat as Visual Image
@@ -1103,11 +1170,12 @@ public class StandalonePaddleIntegrator {
         // }
 
         TagReference headerRef = tagPointer.getTagReference();
-        // canvas.openTag(headerRef);
 
         if (hasWords) {
             try {
+                canvas.openTag(headerRef);
                 addWordLevelOcrTextLayerWithTags(element, tagPointer, canvas, page, pdfPageInfo);
+                canvas.closeTag();
             } catch (Exception e) {
                 logger.warn("⚠️  Failed to paint word-level OCR text layer for page header: {}", e.getMessage());
             }
@@ -1124,10 +1192,9 @@ public class StandalonePaddleIntegrator {
 
         // Text is already drawn above, no Link annotation needed
 
-        // canvas.closeTag();
         tagPointer.moveToParent();
 
-        logger.info("✅ Created P role='Header' tag");
+        logger.info("✅ Created header P tag");
     }
 
     /**
@@ -1142,6 +1209,8 @@ public class StandalonePaddleIntegrator {
         String actualText = element.getText();
         List<WordData> words = element.getWords();
         boolean hasWords = words != null && !words.isEmpty();
+
+        registerHeadingForOutline(page, actualText, words);
         
         // FIX for "Headers - Failed" and "Nested alternate text - Failed":
         // 1. We must provide visible/selectable text content (via addWordLevel...) to pass "Headers - Failed" (Empty Tag).
@@ -1243,8 +1312,7 @@ public class StandalonePaddleIntegrator {
      */
     private void processFooterElement(StandaloneElement element, TagTreePointer tagPointer, PdfCanvas canvas, PdfPage page, PdfPageInfo pdfPageInfo) {
         tagPointer.addTag(StandardRoles.P);
-        tagPointer.getProperties().setRole("Footer");  // Custom role for footer
-        
+
         String actualText = element.getText();
         List<WordData> words = element.getWords();
         boolean hasWords = words != null && !words.isEmpty();
@@ -1334,10 +1402,8 @@ public class StandalonePaddleIntegrator {
      * Structure: TOC > TOCI > Link (similar to Table > TR > TD > Link)
      */
     private void processContentElement(StandaloneElement element, TagTreePointer tagPointer, PdfCanvas canvas, PdfPage page) {
-        // Create TOC tag (using P with custom role)
-        tagPointer.addTag(StandardRoles.P);
-        tagPointer.getProperties().setRole("TOC");
-        
+        tagPointer.addTag(StandardRoles.TOC);
+
         String actualText = "Table of Contents";
         if (element.getText() != null && !element.getText().trim().isEmpty()) {
             actualText = element.getText().substring(0, Math.min(100, element.getText().length()));
@@ -1387,10 +1453,8 @@ public class StandalonePaddleIntegrator {
      */
     private void processTociItem(StandaloneJsonParser.TociItemData tociItem, 
                                  TagTreePointer tagPointer, PdfCanvas canvas, PdfPage page) {
-        // Create TOCI tag (using P with custom role)
-        tagPointer.addTag(StandardRoles.P);
-        tagPointer.getProperties().setRole("TOCI");
-        
+        tagPointer.addTag(StandardRoles.TOCI);
+
         String tociText = tociItem.getText();
         if (tociText == null || tociText.trim().isEmpty()) {
             tociText = "TOC Item " + (tociItem.getTociIndex() + 1);
@@ -1462,7 +1526,8 @@ public class StandalonePaddleIntegrator {
         PdfReader reader = new PdfReader(inputPdf);
         PdfWriter writer = new PdfWriter(boundingBoxFile);
         PdfDocument pdfDoc = new PdfDocument(reader, writer);
-        
+        resetOcrFontCacheForNewDocument();
+
         try {
             PdfFont font = PdfFontFactory.createFont(StandardFonts.HELVETICA);
             

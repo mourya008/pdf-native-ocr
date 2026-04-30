@@ -8,11 +8,14 @@ Configure the settings below, then run. The script will:
   1. Render PDF pages to images (PyMuPDF, DPI=300)
   2. Run DocTR for word-level bounding boxes
   3. (Optional) Enhance text with Qwen VLM line-crop recognition
-  4. Build Java-compatible pipeline JSON
-  5. Run Java StandalonePaddleIntegrator to produce 4 tagged PDFs
+  4. Build Java-compatible pipeline JSON (optional: LAYOUT_JSON or USE_PADDLE_LAYOUT)
+  5. Run Java StandalonePaddleIntegrator to produce tagged PDFs (visible + invisible for
+     doctr and qwen). Java also writes *_bounding_box.pdf (colored layout labels + word boxes);
+     those are kept when KEEP_BOUNDING_BOX_PDF is true (default).
 """
 
 import os
+import re
 import sys
 import time
 import subprocess
@@ -100,6 +103,24 @@ ZOOM = 2.0
 JAVA_PROJECT_DIR = os.path.join(os.path.dirname(__file__), "standalone_java_project")
 STRIP_TEXT_LAYER = False  # Strip existing native text before Java tagging (set True for PDFs with existing OCR)
 
+# Keep Java debug PDFs: {name}_{doctr|qwen}_{visible|invisible}_bounding_box.pdf (region colors + labels, word boxes).
+KEEP_BOUNDING_BOX_PDF = os.getenv("KEEP_BOUNDING_BOX_PDF", "true").lower() in (
+    "true",
+    "1",
+    "yes",
+    "on",
+)
+
+# Optional layout regions (DocLayNet / PaddleX-style labels) — same bbox space as DocTR page images (DPI 300).
+# Set env LAYOUT_JSON or assign a path here. See converter/to_pipeline_json.load_layout_json for schema.
+LAYOUT_JSON = os.getenv("LAYOUT_JSON", "").strip()
+
+# PaddleOCR layout (PP-Structure / LayoutDetection). Ignored if LAYOUT_JSON loads successfully.
+# Install: pip install paddlepaddle paddleocr  (see https://github.com/PaddlePaddle/PaddleOCR )
+USE_PADDLE_LAYOUT = os.getenv("USE_PADDLE_LAYOUT", "false").lower() in ("true", "1", "yes", "on")
+PADDLE_LAYOUT_DEVICE = os.getenv("PADDLE_LAYOUT_DEVICE", "cpu")
+PADDLE_LAYOUT_SCORE = float(os.getenv("PADDLE_LAYOUT_SCORE", "0.5"))
+
 # =============================================================================
 # MAIN
 # =============================================================================
@@ -160,35 +181,77 @@ def strip_text_layer(pdf_path: str, output_path: str) -> bool:
     return True
 
 
+# Full-page scan plates are often emitted as /Figure ... BDC around the raster XObject. That
+# creates untagged Figure marked content (no Alt) and trips PAC PDF/UA checks. We reopen the
+# sequence as Artifact (decorative). PDF requires ``/TagName BMC`` (name *before* BMC);
+# ``BMC /TagName`` is invalid and causes PAC “BMC operator must have 1 operand(s)”.
+_FIGURE_BDC_TO_ARTIFACT = re.compile(r"/Figure\s*<<[^>]*>>\s*BDC", re.IGNORECASE)
+
+
 def wrap_content_streams(pdf_path: str, output_path: str) -> bool:
-    """Wrap each page's content streams in q/Q (save/restore graphics state).
-    This isolates existing transforms (like y-flips) so they don't leak into
-    new content streams added by the Java tagging app.
-    Returns True if any page was fixed."""
+    """Prepare page content for Java tagging.
+
+    1. **Sanitize** each page with PyMuPDF ``clean_contents(sanitize=1)`` so marked-content
+       operators (BMC / BDC / EMC) are balanced. Strict tools (e.g. PAC) often reject PDFs
+       when the source file has unbalanced marked content; that affects both the tagged
+       outputs and the ``*_bounding_box.pdf`` copies that share the same baseline streams.
+
+    2. Optionally **wrap** streams in q/Q when an early unguarded ``cm`` transform is detected,
+       so y-flips do not leak into appended tagging content.
+
+    3. **Drop** any legacy ``StructTreeRoot`` on the catalog so iText can own a single tag
+       tree (avoids orphan Figure / role-map issues carried from the source scan PDF).
+
+    4. **Demote** full-page ``/Figure ... BDC`` wrappers around background imagery to
+       ``/Artifact BMC`` (decorative); keeps ``EMC`` pairing intact.
+    """
     import fitz
 
     doc = fitz.open(pdf_path)
-    fixed = False
-    for page in doc:
-        xrefs = page.get_contents()
-        if not xrefs:
-            continue
-        # Check if existing content has an unguarded cm transform
-        first_stream = doc.xref_stream(xrefs[0]).decode("latin-1", errors="replace")
-        if "cm" in first_stream[:200] and not first_stream.lstrip().startswith("q"):
-            # Wrap all content streams for this page in q/Q
-            page.clean_contents()  # merges multiple streams into one
-            xrefs = page.get_contents()
-            for xref in xrefs:
-                stream = doc.xref_stream(xref)
-                doc.update_stream(xref, b"q\n" + stream + b"\nQ\n")
-            fixed = True
+    did_q_wrap = False
+    figure_demoted = False
+    try:
+        for page in doc:
+            page.clean_contents(sanitize=1)
 
-    if fixed:
-        doc.save(output_path)
-        print(f"  Wrapped content streams (isolated transforms) → {Path(output_path).name}")
+            xrefs = page.get_contents()
+            if not xrefs:
+                continue
+            first_stream = doc.xref_stream(xrefs[0]).decode("latin-1", errors="replace")
+            if "cm" in first_stream[:200] and not first_stream.lstrip().startswith("q"):
+                page.clean_contents(sanitize=1)
+                xrefs = page.get_contents()
+                for xref in xrefs:
+                    stream = doc.xref_stream(xref)
+                    doc.update_stream(xref, b"q\n" + stream + b"\nQ\n")
+                did_q_wrap = True
+                xrefs = page.get_contents()
+
+            for xref in xrefs:
+                stream = doc.xref_stream(xref).decode("latin-1", errors="replace")
+                new_stream, n = _FIGURE_BDC_TO_ARTIFACT.subn("/Artifact BMC ", stream)
+                if n:
+                    figure_demoted = True
+                    doc.update_stream(xref, new_stream.encode("latin-1", errors="replace"))
+
+        cat = doc.pdf_catalog()
+        doc.xref_set_key(cat, "StructTreeRoot", "null")
+
+        doc.save(output_path, garbage=4, deflate=True)
+    except Exception as e:
+        print(f"  WARNING: Could not sanitize/wrap PDF for Java: {e}")
+        doc.close()
+        return False
     doc.close()
-    return fixed
+
+    extra = []
+    if did_q_wrap:
+        extra.append("q/Q-wrapped")
+    if figure_demoted:
+        extra.append("Figure→Artifact for scan plates")
+    extra.append("catalog StructTreeRoot cleared")
+    print(f"  Sanitized streams ({', '.join(extra)}) → {Path(output_path).name}")
+    return True
 
 
 def _build_java_jar():
@@ -248,10 +311,20 @@ def run_java_pipeline(json_path: str, pdf_path: str, output_dir: str, tag: str =
     _run_java_jar(jar_path, json_path, pdf_path, invisible_pdf, visible=False)
     _run_java_jar(jar_path, json_path, pdf_path, visible_pdf, visible=True)
 
-    # Uncomment below to keep bounding_box PDFs (Java auto-generates them)
     import glob
-    for bb_file in glob.glob(os.path.join(abs_out, "*_bounding_box.pdf")):
-        os.remove(bb_file)
+
+    if KEEP_BOUNDING_BOX_PDF:
+        bb_files = sorted(glob.glob(os.path.join(abs_out, "*_bounding_box.pdf")))
+        if bb_files:
+            print("  Bounding-box / layout debug PDFs:")
+            for f in bb_files:
+                print(f"    {f}")
+    else:
+        for bb_file in glob.glob(os.path.join(abs_out, "*_bounding_box.pdf")):
+            try:
+                os.remove(bb_file)
+            except OSError:
+                pass
 
 
 def _save_annotated_images(images, ocr_pages, page_numbers, pages_dir):
@@ -412,12 +485,40 @@ def process_pdf(pdf_path: str, predictor, qwen_client):
 
     # Save DocTR-only results (before Qwen line enhancement) for comparison
     import copy
-    from converter.to_pipeline_json import build_pipeline_json, save_pipeline_json
+    from converter.to_pipeline_json import build_pipeline_json, save_pipeline_json, load_layout_json
+
+    layout_path = LAYOUT_JSON if LAYOUT_JSON else None
+    layout_by_page = load_layout_json(layout_path) if layout_path else None
+    layout_detector = "none"
+    if layout_by_page:
+        print(f"  Layout regions: {layout_path} ({len(layout_by_page)} page(s))")
+        layout_detector = "external_json"
+    elif layout_path:
+        print(f"  WARNING: LAYOUT_JSON not found or empty: {layout_path}")
+
+    if layout_by_page is None and USE_PADDLE_LAYOUT:
+        from ocr.paddle_layout import run_paddle_layout, is_paddle_layout_available
+
+        if not is_paddle_layout_available():
+            print("  WARNING: USE_PADDLE_LAYOUT is on but paddleocr is not installed (pip install paddlepaddle paddleocr)")
+        else:
+            print(f"\n  Running PaddleOCR layout (device={PADDLE_LAYOUT_DEVICE})...")
+            t_layout = time.perf_counter()
+            layout_by_page = run_paddle_layout(
+                images,
+                page_numbers,
+                device=PADDLE_LAYOUT_DEVICE,
+                score_threshold=PADDLE_LAYOUT_SCORE,
+            )
+            layout_detector = "paddleocr"
+            print(f"  Paddle layout done: {len(layout_by_page)} page(s) in {time.perf_counter() - t_layout:.1f}s")
 
     doctr_only_pages = copy.deepcopy(ocr_pages)
     doctr_json = build_pipeline_json(
         pdf_path=pdf_path, ocr_pages=doctr_only_pages,
         page_numbers=page_numbers, dpi=DPI, zoom=ZOOM, y_tolerance=Y_TOLERANCE,
+        layout_by_page=layout_by_page,
+        layout_detector=layout_detector,
     )
     doctr_json["metadata"]["ocr_method"] = "doctr_only"
     doctr_json_path = os.path.join(out_dir, f"{pdf_name}_doctr_only.json")
@@ -478,6 +579,8 @@ def process_pdf(pdf_path: str, predictor, qwen_client):
         dpi=DPI,
         zoom=ZOOM,
         y_tolerance=Y_TOLERANCE,
+        layout_by_page=layout_by_page,
+        layout_detector=layout_detector,
     )
 
     json_path = os.path.join(out_dir, f"{pdf_name}_raw_results.json")

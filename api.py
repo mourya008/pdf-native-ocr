@@ -104,6 +104,18 @@ ZOOM = 2.0
 OUTPUT_DIR = "./logs/jobs"
 STRIP_TEXT_LAYER = False
 SAVE_DEBUG = True
+LAYOUT_JSON = os.getenv("LAYOUT_JSON", "").strip()
+USE_PADDLE_LAYOUT = os.getenv("USE_PADDLE_LAYOUT", "false").lower() in ("true", "1", "yes", "on")
+PADDLE_LAYOUT_DEVICE = os.getenv("PADDLE_LAYOUT_DEVICE", "cpu")
+PADDLE_LAYOUT_SCORE = float(os.getenv("PADDLE_LAYOUT_SCORE", "0.5"))
+
+# Java writes *_bounding_box.pdf alongside tagged PDFs; keep by default for QA.
+KEEP_BOUNDING_BOX_PDF = os.getenv("KEEP_BOUNDING_BOX_PDF", "true").lower() in (
+    "true",
+    "1",
+    "yes",
+    "on",
+)
 
 MAX_CONCURRENT_JOBS = 2   # Max jobs running at the same time
 UPLOAD_DIR = "./logs/uploads"   # Temp storage for uploaded PDFs
@@ -367,11 +379,36 @@ def _process_pdf(job_id: str, pdf_path: str) -> dict:
                     ocr_pages[i]["words"] = page_words
 
     # Save DocTR-only JSON
-    from converter.to_pipeline_json import build_pipeline_json
+    from converter.to_pipeline_json import build_pipeline_json, load_layout_json
+
+    layout_by_page = load_layout_json(LAYOUT_JSON) if LAYOUT_JSON else None
+    layout_detector = "none"
+    if layout_by_page:
+        layout_detector = "external_json"
+    elif LAYOUT_JSON:
+        logger.warning("LAYOUT_JSON set but file missing or empty: %s", LAYOUT_JSON)
+
+    if layout_by_page is None and USE_PADDLE_LAYOUT:
+        from ocr.paddle_layout import run_paddle_layout, is_paddle_layout_available
+
+        if is_paddle_layout_available():
+            logger.info("Running PaddleOCR layout (device=%s)", PADDLE_LAYOUT_DEVICE)
+            layout_by_page = run_paddle_layout(
+                images,
+                page_numbers,
+                device=PADDLE_LAYOUT_DEVICE,
+                score_threshold=PADDLE_LAYOUT_SCORE,
+            )
+            layout_detector = "paddleocr"
+        else:
+            logger.warning("USE_PADDLE_LAYOUT on but paddleocr not installed")
+
     doctr_only_pages = copy.deepcopy(ocr_pages)
     doctr_json = build_pipeline_json(
         pdf_path=pdf_path, ocr_pages=doctr_only_pages,
         page_numbers=page_numbers, dpi=DPI, zoom=ZOOM, y_tolerance=Y_TOLERANCE,
+        layout_by_page=layout_by_page,
+        layout_detector=layout_detector,
     )
     doctr_json["metadata"]["ocr_method"] = "doctr_only"
 
@@ -399,6 +436,8 @@ def _process_pdf(job_id: str, pdf_path: str) -> dict:
     pipeline_json = build_pipeline_json(
         pdf_path=pdf_path, ocr_pages=ocr_pages,
         page_numbers=page_numbers, dpi=DPI, zoom=ZOOM, y_tolerance=Y_TOLERANCE,
+        layout_by_page=layout_by_page,
+        layout_detector=layout_detector,
     )
 
     # Build text JSON from pipeline JSON
@@ -463,8 +502,16 @@ def _save_and_tag_pdf(result: dict) -> dict:
                     tagged_pdfs[f"{tag}_{label}"] = out_pdf
 
         import glob
-        for bb_file in glob.glob(os.path.join(abs_out, "*_bounding_box.pdf")):
-            os.remove(bb_file)
+
+        if not KEEP_BOUNDING_BOX_PDF:
+            for bb_file in glob.glob(os.path.join(abs_out, "*_bounding_box.pdf")):
+                try:
+                    os.remove(bb_file)
+                except OSError:
+                    pass
+        else:
+            for bb_file in sorted(glob.glob(os.path.join(abs_out, "*_bounding_box.pdf"))):
+                logger.info("Bounding-box debug PDF: %s", bb_file)
 
     return {"tagged_pdfs": tagged_pdfs, "text_json_path": text_json_path}
 
